@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# cherry-studio-session-export — extract a broken session's chat history from agents.db
+# as markdown, so you can re-feed it to the model after the session is repaired.
+#
+# Usage:
+#   cherry-studio-session-export                         → interactive: list sessions, pick one
+#   cherry-studio-session-export "AGV修复与测试"           → export by name (fuzzy match)
+#   cherry-studio-session-export --all                   → export all agent sessions
+#
+# Output: ~/Documents/cherry-studio-exports/<session-name>.md
+
+set -euo pipefail
+
+CS_DATA="${HOME}/.config/CherryStudio"
+DB="${CS_DATA}/Data/agents.db"
+EXPORT_DIR="${HOME}/Documents/cherry-studio-exports"
+
+color()  { printf '\033[%sm%s\033[0m' "$1" "$2"; }
+green()  { color '1;32' "$*"; }
+red()    { color '1;31' "$*"; }
+yellow() { color '1;33' "$*"; }
+dim()    { color '2'    "$*"; }
+
+[[ -f "$DB" ]] || { red "agents.db not found at $DB"; exit 1; }
+command -v sqlite3 >/dev/null || { red "sqlite3 not installed"; exit 1; }
+mkdir -p "$EXPORT_DIR"
+
+# --- find session ---
+QUERY="${1:-}"
+SESSION_ID=""
+SESSION_NAME=""
+
+if [[ -z "$QUERY" || "$QUERY" == "--interactive" ]]; then
+  # List sessions and let user pick
+  echo "$(dim 'Available agent sessions:')"
+  echo
+  mapfile -t SESSIONS < <(sqlite3 -separator '|' "$DB" "
+    SELECT s.id, s.name, COUNT(m.id)
+    FROM sessions s
+    LEFT JOIN session_messages m ON m.session_id = s.id
+    GROUP BY s.id
+    ORDER BY s.updated_at DESC;
+  ")
+  i=1
+  declare -A IDX_MAP
+  for row in "${SESSIONS[@]}"; do
+    IFS='|' read -r sid sname cnt <<<"$row"
+    printf "  %2d) %s  (%s messages)\n" "$i" "$(dim "$sname")" "$cnt"
+    IDX_MAP[$i]="$sid|$sname"
+    ((i++))
+  done
+  echo
+  read -rp "$(yellow 'Pick a session number (or type name): ')" choice
+  if [[ "$choice" =~ ^[0-9]+$ ]] && [[ -n "${IDX_MAP[$choice]:-}" ]]; then
+    IFS='|' read -r SESSION_ID SESSION_NAME <<<"${IDX_MAP[$choice]}"
+  else
+    QUERY="$choice"
+  fi
+fi
+
+if [[ -z "$SESSION_ID" ]]; then
+  # Fuzzy match by name
+  MATCH=$(sqlite3 -separator '|' "$DB" "
+    SELECT id, name FROM sessions
+    WHERE name LIKE '%${QUERY//\'/\'\'}%'
+    ORDER BY updated_at DESC LIMIT 1;
+  ")
+  if [[ -z "$MATCH" ]]; then
+    red "No session matching '${QUERY}'"
+    exit 1
+  fi
+  IFS='|' read -r SESSION_ID SESSION_NAME <<<"$MATCH"
+fi
+
+# --- sanitize filename ---
+SAFE_NAME=$(echo "$SESSION_NAME" | sed 's|/|_|g')
+OUTFILE="${EXPORT_DIR}/${SAFE_NAME}.md"
+
+# --- check for existing file ---
+if [[ -f "$OUTFILE" ]]; then
+  yellow "File exists: ${OUTFILE}"
+  read -rp "Overwrite? [y/N] " ans
+  [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]] || { dim "Aborted."; exit 0; }
+fi
+
+# --- export ---
+echo "$(dim '→') Exporting '${SESSION_NAME}'..."
+
+python3 - "$DB" "$SESSION_ID" "$SESSION_NAME" << 'PYEOF' > "$OUTFILE"
+import json, sqlite3, sys
+
+db, sid, sname = sys.argv[1], sys.argv[2], sys.argv[3]
+
+conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+rows = conn.execute(
+    "SELECT role, content FROM session_messages WHERE session_id = ? ORDER BY id ASC",
+    (sid,)
+).fetchall()
+conn.close()
+
+def extract_text(content_json):
+    try:
+        msg = json.loads(content_json)
+    except Exception:
+        return content_json
+    blocks = msg.get('blocks', [])
+    texts = []
+    for b in blocks:
+        t = b.get('type', '')
+        c = b.get('content', '')
+        if t == 'main_text' and c:
+            texts.append(c)
+        elif t == 'thinking' and c:
+            texts.append(f'<details><summary>thinking</summary>\n\n{c}\n\n</details>')
+    return '\n\n'.join(texts) if texts else content_json
+
+print(f'# {sname}')
+print()
+print(f'*{len(rows)} messages exported from agents.db — re-feed to model after session repair*')
+print()
+print('---')
+print()
+
+for role, raw in rows:
+    text = extract_text(raw)
+    if not text.strip():
+        continue
+    if role == 'user':
+        print('## 🧑 user')
+    elif role == 'assistant':
+        print('## 🤖 assistant')
+    else:
+        print(f'## {role}')
+    print()
+    print(text)
+    print()
+    print('---')
+    print()
+
+print(f'*End of export — {len(rows)} messages*')
+PYEOF
+
+MSG_COUNT=$(grep -cE '^## ' "$OUTFILE" || echo 0)
+FILE_SIZE=$(du -h "$OUTFILE" | cut -f1)
+
+echo
+green "Done: ${OUTFILE}  (${FILE_SIZE}, ${MSG_COUNT} messages)"
+echo
+echo "$(dim 'To re-feed this to the model:')"
+echo "  1. Run cherry-studio-session-doctor first to fix the orphan session"
+echo "  2. Open the repaired session, send:"
+echo "     \"请先阅读以下历史记录，然后继续帮我：\""
+echo "  3. Paste the contents of this file"

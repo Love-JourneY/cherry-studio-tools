@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# cherry-studio-session-backup — back up Cherry Studio agent data (DB + SDK jsonls)
+# so that a restore round-trip doesn't orphan agent_session_ids.
+#
+# Usage:
+#   cherry-studio-session-backup              → ~/Backups/cherry-studio-session-<date>.tar.gz
+#   cherry-studio-session-backup /path/out    → custom output dir
+#
+# Restore:
+#   tar xzf cherry-studio-session-<date>.tar.gz -C ~/.config/CherryStudio/
+#   (overwrites agents.db and .claude/projects/)
+
+set -euo pipefail
+
+CS_DATA="${HOME}/.config/CherryStudio"
+DB="${CS_DATA}/Data/agents.db"
+CLAUDE_PROJ="${CS_DATA}/.claude/projects"
+
+OUTDIR="${1:-${HOME}/Backups}"
+mkdir -p "$OUTDIR"
+
+STAMP="$(date +%Y%m%d-%H%M%S)"
+TMPDIR="$(mktemp -d)"
+OUTFILE="${OUTDIR}/cherry-studio-session-${STAMP}.tar.gz"
+
+color()  { printf '\033[%sm%s\033[0m' "$1" "$2"; }
+green()  { color '1;32' "$*"; }
+red()    { color '1;31' "$*"; }
+yellow() { color '1;33' "$*"; }
+dim()    { color '2'    "$*"; }
+
+# --- preflight ---
+[[ -f "$DB" ]] || { red "agents.db not found at $DB"; exit 1; }
+
+if pgrep -f 'cherry.*studio|Cherry.*Studio' >/dev/null 2>&1; then
+  yellow "⚠ Cherry Studio is running — DB may be mid-write. Continue anyway? [y/N]"
+  read -r ans
+  [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]] || { dim "Aborted."; exit 0; }
+fi
+
+# --- copy ---
+echo "$(dim '→') Copying agents.db..."
+cp "$DB" "$TMPDIR/agents.db"
+
+DB_SIZE=$(du -h "$DB" | cut -f1)
+echo "  agents.db  $(green "$DB_SIZE")"
+
+if [[ -d "$CLAUDE_PROJ" ]]; then
+  echo "$(dim '→') Copying .claude/projects/..."
+  cp -r "$CLAUDE_PROJ" "$TMPDIR/projects"
+
+  PROJ_SIZE=$(du -sh "$CLAUDE_PROJ" | cut -f1)
+  JSONL_COUNT=$(find "$CLAUDE_PROJ" -name '*.jsonl' | wc -l)
+  echo "  .claude/projects/  $(green "$PROJ_SIZE")  ($JSONL_COUNT jsonl files)"
+else
+  yellow "  ⚠ .claude/projects/ not found — nothing to back up for SDK sessions"
+fi
+
+# --- archive ---
+echo "$(dim '→') Creating archive..."
+tar czf "$OUTFILE" -C "$TMPDIR" .
+
+ARCHIVE_SIZE=$(du -h "$OUTFILE" | cut -f1)
+rm -rf "$TMPDIR"
+
+echo
+green "Done: ${OUTFILE}  (${ARCHIVE_SIZE})"
+echo
+echo "$(dim 'Restore command:')"
+echo "  tar xzf ${OUTFILE} -C ${CS_DATA}/"
+echo
+echo "$(yellow 'Note:') restore will overwrite existing agents.db and .claude/projects/"
+echo "$(dim 'Quit Cherry Studio before restoring.')"

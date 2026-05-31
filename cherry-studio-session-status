@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# cherry-studio-session-status — full audit of Cherry Studio agent session health.
+# Cross-references agents.db against .claude/projects/ jsonls.
+#
+# Usage:
+#   cherry-studio-session-status          → full audit, interactive actions
+#   cherry-studio-session-status --quiet  → report only, no prompts
+
+set -euo pipefail
+
+CS_DATA="${HOME}/.config/CherryStudio"
+DB="${CS_DATA}/Data/agents.db"
+CLAUDE_PROJ="${CS_DATA}/.claude/projects"
+BIN_DIR="$(dirname "$(realpath "$0")")"
+QUIET=false
+[[ "${1:-}" == "--quiet" ]] && QUIET=true
+
+[[ -f "$DB" ]] || { echo "agents.db not found"; exit 1; }
+command -v python3 >/dev/null || { echo "python3 required"; exit 1; }
+
+# Copy DB to avoid lock contention
+TMPDB="$(mktemp /tmp/cherry-studio-status-db-XXXXXX.db)"
+cp "$DB" "$TMPDB"
+trap "rm -f $TMPDB" EXIT
+
+# Delegate everything to Python
+DOCTOR="${BIN_DIR}/cherry-studio-session-doctor"
+EXPORT="${BIN_DIR}/cherry-studio-session-export"
+
+python3 - "$TMPDB" "$CLAUDE_PROJ" "$QUIET" "$DOCTOR" "$EXPORT" << 'PYEOF'
+import sqlite3, os, sys, json, re, subprocess
+from pathlib import Path
+
+DB = sys.argv[1]
+CLAUDE_PROJ = sys.argv[2]
+QUIET = sys.argv[3] == "true"
+DOCTOR = sys.argv[4]
+EXPORT = sys.argv[5]
+
+G = '\033[1;32m'; R = '\033[1;31m'; Y = '\033[1;33m'
+B = '\033[1;34m'; D = '\033[2m'; BD = '\033[1m'; X = '\033[0m'
+g = lambda s: f"{G}{s}{X}"; r = lambda s: f"{R}{s}{X}"
+y = lambda s: f"{Y}{s}{X}"; b = lambda s: f"{B}{s}{X}"
+dim = lambda s: f"{D}{s}{X}"; bold = lambda s: f"{BD}{s}{X}"
+
+def enc(cwd):
+    return re.sub(r'[/\\:.]', '-', cwd) if cwd else ''
+
+def first_path(s):
+    try: return json.loads(s)[0]
+    except: return ''
+
+def has_bs(s):
+    return '\\\\' in s
+
+# ── collect sessions from DB ──
+conn = sqlite3.connect(f'file:{DB}?mode=ro', uri=True)
+sessions = {}
+for row in conn.execute("""
+    SELECT s.id, s.name, s.agent_id, s.accessible_paths,
+      COALESCE((SELECT m.agent_session_id FROM session_messages m
+        WHERE m.session_id=s.id AND m.agent_session_id!='' AND m.agent_session_id IS NOT NULL
+        ORDER BY m.id DESC LIMIT 1), ''),
+      (SELECT COUNT(*) FROM session_messages m WHERE m.session_id=s.id)
+    FROM sessions s ORDER BY s.updated_at DESC
+"""):
+    sid, name, aid, paths, sdk, n = row
+    cwd = first_path(paths)
+    sessions[sid] = dict(id=sid, name=name, agent_id=aid,
+        cwd=cwd, cwd_raw=paths, sdk_id=sdk, msg_count=n,
+        path_broken=has_bs(paths), encoded=enc(cwd),
+        jsonl_exists=False, jsonl_path='', jsonl_size='')
+
+# all agent_session_ids (including deleted sessions)
+all_sdk = {}
+for row in conn.execute("""
+    SELECT DISTINCT agent_session_id, session_id FROM session_messages
+    WHERE agent_session_id!='' AND agent_session_id IS NOT NULL
+"""):
+    all_sdk[row[0]] = row[1]
+conn.close()
+
+# ── collect jsonls from disk ──
+disk = {}
+if os.path.isdir(CLAUDE_PROJ):
+    for d in Path(CLAUDE_PROJ).iterdir():
+        if not d.is_dir(): continue
+        for f in d.glob('*.jsonl'):
+            sid = f.stem
+            sz = f.stat().st_size
+            szh = f"{sz/1024:.0f}K" if sz<1024*1024 else f"{sz/1024/1024:.1f}M"
+            disk[sid] = dict(encoded=d.name, path=str(f), size=szh)
+
+# ── cross-reference ──
+for s in sessions.values():
+    if s['sdk_id'] and s['sdk_id'] in disk:
+        s['jsonl_exists'] = True
+        s['jsonl_path'] = disk[s['sdk_id']]['path']
+        s['jsonl_size'] = disk[s['sdk_id']]['size']
+
+referenced = {s['sdk_id'] for s in sessions.values() if s['sdk_id']}
+ref_from_msgs = set(all_sdk.keys())
+all_ref = referenced | ref_from_msgs
+
+missing = [s for s in sessions.values() if s['sdk_id'] and not s['jsonl_exists']]
+healthy = sum(1 for s in sessions.values() if s['sdk_id'] and s['jsonl_exists'])
+broken = len(missing)
+path_bad = sum(1 for s in sessions.values() if s['path_broken'])
+no_sdk = sum(1 for s in sessions.values() if not s['sdk_id'])
+orphans = {k:v for k,v in disk.items() if k not in all_ref}
+
+sessions_set = set(sessions.keys())
+deleted = {}
+for sdk_id, sess_id in all_sdk.items():
+    if sess_id not in sessions_set and sdk_id in disk:
+        deleted[sdk_id] = sess_id
+
+# ── render ──
+print()
+print(f"  {bold('Cherry Studio Session Status')}")
+print(f"  {dim('DB:')} {DB}")
+print(f"  {dim('SDK:')} {CLAUDE_PROJ}")
+print()
+
+print(f"  {bold('SUMMARY')}")
+print(f"  ├─ {g(str(healthy))}  healthy (jsonl present on disk)")
+print(f"  ├─ {r(str(broken))}  broken (jsonl MISSING — will crash)")
+print(f"  ├─ {y(str(path_bad))}  path corruption (Windows backslashes)")
+print(f"  ├─ {dim(str(no_sdk))}  no SDK session yet")
+print(f"  ├─ {y(str(len(orphans)))}  orphan jsonls (disk-only, no DB ref)")
+print(f"  └─ {dim(str(len(deleted)))}  deleted-session residue")
+print()
+
+if healthy:
+    print(f"  {g('● HEALTHY')} ({healthy})")
+    for s in sessions.values():
+        if s['sdk_id'] and s['jsonl_exists']:
+            flag = y(' ⚠ path') if s['path_broken'] else g(' ✓')
+            print(f"    {flag} {dim(s['name'])}  {dim(s['jsonl_size'])}  {dim('#'+s['id'][-8:])}")
+    print()
+
+if broken:
+    print(f"  {r('● BROKEN')} — jsonl missing, next message will crash ({broken})")
+    for s in missing:
+        flag = y(' ⚠ path') if s['path_broken'] else r(' ✗')
+        print(f"    {flag} {bold(s['name'])}")
+        print(f"       sdk_id: {r(s['sdk_id'])}")
+        print(f"       cwd:    {dim(s['cwd'])}")
+        print(f"       msgs:   {s['msg_count']}")
+        if s['path_broken']:
+            print(f"       raw:    {y(s['cwd_raw'][:80])}")
+    print()
+
+if path_bad:
+    print(f"  {y('● PATH CORRUPTION')} — backslashes on Linux ({path_bad})")
+    for s in sessions.values():
+        if s['path_broken']:
+            fixed = s['cwd'].replace('\\', '/')
+            print(f"    {y('⚠')} {dim(s['name'])}")
+            print(f"       {y(s['cwd_raw'][:80])}")
+    print()
+
+if orphans:
+    print(f"  {y('● ORPHAN JSONLS')} — on disk, no session references ({len(orphans)})")
+    for sid, info in orphans.items():
+        print(f"    {dim('·')} {sid}  {dim(info['size'])}  {dim(info['encoded'])}")
+    print()
+
+if deleted:
+    print(f"  {dim('● DELETED SESSION RESIDUE')} ({len(deleted)})")
+    for sid, sess_id in deleted.items():
+        info = disk[sid]
+        print(f"    {dim('·')} {sid}  {dim(info['size'])}")
+        print(f"       old session: {dim(sess_id)}")
+    print()
+
+if no_sdk:
+    print(f"  {dim('● NO SDK SESSION YET')} ({no_sdk})")
+    for s in sessions.values():
+        if not s['sdk_id']:
+            print(f"    {dim('○')} {dim(s['name'])}  {dim(str(s['msg_count']))} msgs")
+    print()
+
+if QUIET:
+    print(dim("(--quiet: report only)"))
+    sys.exit(0)
+
+# ── interactive ──
+def ask(prompt, default='n'):
+    try:
+        a = input(f"    {prompt} [y/N] ")
+        return a.lower() in ('y','yes')
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+did = False
+
+if broken:
+    print(f"{y('┌─ BROKEN SESSIONS ────────────────────────────────')}")
+    for s in missing:
+        print(f"  │")
+        print(f"  │  {bold(s['name'])}  ({s['msg_count']} msgs)")
+        print(f"  │  sdk_id {r(s['sdk_id'])} — no jsonl on disk")
+        print(f"  │")
+        print(f"  │  [1] {g('doctor')}  — clear orphan sdk_id (session usable, loses model context)")
+        print(f"  │  [2] {g('export')}  — export {s['msg_count']} msgs as markdown for re-feeding")
+        print(f"  │  [3] {dim('skip')}     — leave broken (default)")
+        try: ch = input(f"  │  Choose [1/2/3]: ").strip()
+        except: ch = '3'
+        if ch == '1':
+            print(f"  │  {b('→')} Launching doctor...")
+            if os.path.exists(DOCTOR):
+                os.execv(DOCTOR, [DOCTOR])
+            else:
+                print(f"  │  {r('doctor not found')}: {DOCTOR}")
+            did = True
+        elif ch == '2':
+            print(f"  │  {b('→')} Exporting '{s['name']}'...")
+            if os.path.exists(EXPORT):
+                os.execv(EXPORT, [EXPORT, s['name']])
+            else:
+                print(f"  │  {r('export not found')}: {EXPORT}")
+            did = True
+        else:
+            print(f"  │  {dim('skipped')}")
+    print(f"{y('└────────────────────────────────────────────────────')}")
+    print()
+
+if orphans:
+    print(f"{y('┌─ ORPHAN JSONLS ────────────────────────────────────')}")
+    for sid, info in orphans.items():
+        print(f"  │  {sid}  {dim(info['size'])}")
+        if ask(f"Delete {dim(info['path'])}?", 'n'):
+            os.remove(info['path'])
+            print(f"  │  {r('deleted')}")
+            did = True
+        else:
+            print(f"  │  {dim('kept')}")
+    print(f"{y('└────────────────────────────────────────────────────')}")
+    print()
+
+if deleted:
+    print(f"{dim('┌─ DELETED SESSION RESIDUE ─────────────────────────')}")
+    for sid, sess_id in deleted.items():
+        info = disk[sid]
+        print(f"  │  {sid}  {dim(info['size'])}  → old session {dim(sess_id)}")
+        if ask(f"Clean up (delete jsonl + clear messages)?", 'n'):
+            os.remove(info['path'])
+            subprocess.run(['sqlite3', DB,
+                f"DELETE FROM session_messages WHERE agent_session_id='{sid}';"],
+                check=False)
+            print(f"  │  {r('cleaned')}")
+            did = True
+        else:
+            print(f"  │  {dim('kept')}")
+    print(f"{dim('└────────────────────────────────────────────────────')}")
+    print()
+
+if did:
+    print(f"{b('Actions applied.')}")
+else:
+    print(f"{dim('No actions taken.')}")
+
+print()
+print(f"{dim('Related:')} cherry-studio-session doctor | export | backup")
+print(f"{dim('Re-run:')}  cherry-studio-session-status")
+PYEOF

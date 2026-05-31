@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# cherry-studio-session — entry point for all Cherry Studio session tools.
+#
+# Usage:
+#   cherry-studio-session                → interactive menu
+#   cherry-studio-session backup         → back up DB + SDK jsonls
+#   cherry-studio-session doctor         → diagnose + fix orphan sessions
+#   cherry-studio-session export [name]  → export session history as markdown
+
+set -euo pipefail
+
+BIN_DIR="$(dirname "$(realpath "$0")")"
+
+STATUS="${BIN_DIR}/cherry-studio-session-status"
+BACKUP="${BIN_DIR}/cherry-studio-session-backup"
+DOCTOR="${BIN_DIR}/cherry-studio-session-doctor"
+EXPORT="${BIN_DIR}/cherry-studio-session-export"
+
+color()  { printf '\033[%sm%s\033[0m' "$1" "$2"; }
+green()  { color '1;32' "$*"; }
+yellow() { color '1;33' "$*"; }
+dim()    { color '2'    "$*"; }
+
+menu() {
+  echo
+  echo "  $(green 'Cherry Studio Session Tools')"
+  echo
+  echo "  $(dim '1)') status   — 全面审计：哪些会话健康、哪些损坏、哪些残留"
+  echo "  $(dim '2)') doctor   — 诊断 + 修复孤儿 agent 会话（需关 Cherry Studio）"
+  echo "  $(dim '3)') export   — 导出会话历史为 Markdown（重新投喂用）"
+  echo "  $(dim '4)') backup   — 备份 agents.db + .claude/projects/ → tar.gz"
+  echo "  $(dim 'q)') quit"
+  echo
+  read -rp "  $(yellow '选一个:') " choice
+  case "${choice,,}" in
+    1|status)  exec "$STATUS" ;;
+    2|doctor)  exec "$DOCTOR" ;;
+    3|export)  exec "$EXPORT" ;;
+    4|backup)  exec "$BACKUP" ;;
+    q|quit)    exit 0 ;;
+    *)         echo; echo "$(color '1;31' 'Invalid choice')"; menu ;;
+  esac
+}
+
+case "${1:-}" in
+  ""|-h|--help|help)
+    if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || "${1:-}" == "help" ]]; then
+      echo "Usage: cherry-studio-session [status|doctor|export [name]|backup]"
+      echo
+      echo "  status          全面审计会话健康状态（DB ↔ 文件系统交叉比对）"
+      echo "  doctor          诊断 + 修复孤儿 agent 会话（需关闭 Cherry Studio）"
+      echo "  export [name]   导出会话历史 → ~/Documents/cherry-studio-exports/"
+      echo "  backup          备份 agents.db + .claude/projects/ → ~/Backups/"
+      echo
+      exit 0
+    fi
+    menu
+    ;;
+  status)
+    exec "$STATUS" "$@"
+    ;;
+  backup)
+    exec "$BACKUP"
+    ;;
+  doctor)
+    exec "$DOCTOR"
+    ;;
+  export)
+    shift
+    exec "$EXPORT" "$@"
+    ;;
+  *)
+    echo "Unknown: $1"
+    echo "Usage: cherry-studio-session [status|doctor|export [name]|backup]"
+    exit 1
+    ;;
+esac

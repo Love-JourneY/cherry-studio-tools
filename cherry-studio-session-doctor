@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# cherry-studio-session-doctor — diagnose and repair Cherry Studio agent sessions
+# orphaned by Claude Code SDK after backup/restore or path corruption.
+#
+# Symptom it heals:
+#   AI_ProviderSpecificError: No conversation found with session ID: <uuid>
+#
+# Strategy:
+#   1) Detect orphan agent_session_ids (DB references a uuid whose .jsonl is gone)
+#   2) Detect path-corrupt accessible_paths (backslashes on POSIX)
+#   3) After confirmation, normalize paths and clear orphan ids — next message
+#      starts a fresh SDK session. Visible message history is preserved.
+#
+# Run BEFORE starting Cherry Studio. The DB is locked while the app runs.
+
+set -euo pipefail
+
+CS_DATA="${HOME}/.config/CherryStudio"
+DB="${CS_DATA}/Data/agents.db"
+CLAUDE_ROOT="${CS_DATA}/.claude"
+PROJECTS_DIR="${CLAUDE_ROOT}/projects"
+
+color()  { printf '\033[%sm%s\033[0m' "$1" "$2"; }
+red()    { color '1;31' "$*"; }
+green()  { color '1;32' "$*"; }
+yellow() { color '1;33' "$*"; }
+blue()   { color '1;34' "$*"; }
+dim()    { color '2'    "$*"; }
+
+die() { red "ERROR: $*"; echo; exit 1; }
+
+# --- Preflight ---------------------------------------------------------------
+[[ -f "$DB" ]] || die "Cherry Studio agents.db not found at $DB"
+command -v sqlite3 >/dev/null || die "sqlite3 not installed (sudo pacman -S sqlite)"
+
+while pgrep -f 'cherry.*studio|Cherry.*Studio' >/dev/null 2>&1; do
+  echo
+  yellow "Cherry Studio is running — DB is locked and cannot be modified."
+  echo
+  read -rp "$(yellow 'Close Cherry Studio (check tray icon too), then press Enter to continue...') " _
+  if pgrep -f 'cherry.*studio|Cherry.*Studio' >/dev/null 2>&1; then
+    red "Cherry Studio is still running."
+  fi
+done
+
+# Verify DB not locked
+while ! sqlite3 "$DB" 'SELECT 1' >/dev/null 2>&1; do
+  yellow "Database is still locked. Cherry Studio may still be exiting..."
+  sleep 2
+done
+
+green "Cherry Studio closed, DB unlocked."
+
+echo "$(blue '==') Cherry Studio Session Doctor"
+echo "$(dim "DB:           $DB")"
+echo "$(dim "Claude root:  $CLAUDE_ROOT")"
+echo
+
+# --- Helpers -----------------------------------------------------------------
+# Encode a cwd path the same way Claude Code SDK does for project dirs:
+# replace /, \, :, . with -
+encode_cwd() { printf '%s' "$1" | sed 's/[/\\:.]/-/g'; }
+
+# Extract first path from a JSON array string like ["/foo/bar"] (or with backslashes)
+# Output the raw decoded path (single backslash-escapes resolved to literals).
+first_path() {
+  python3 -c '
+import json, sys
+try:
+    paths = json.loads(sys.argv[1])
+    print(paths[0] if paths else "")
+except Exception:
+    print("")
+' "$1"
+}
+
+# Convert a POSIX-corrupted path "\home\bubu12\..." to "/home/bubu12/..."
+posix_normalize() { printf '%s' "$1" | tr '\\\\' '/'; }
+
+# --- Scan --------------------------------------------------------------------
+echo "$(blue '--') Scanning sessions"
+
+# Pull every (session_id, name, accessible_paths, latest_agent_session_id)
+mapfile -t ROWS < <(sqlite3 -separator $'\x1f' "$DB" "
+  SELECT s.id, s.name, COALESCE(s.accessible_paths,'[]'),
+         COALESCE((
+            SELECT m.agent_session_id FROM session_messages m
+             WHERE m.session_id = s.id
+               AND m.agent_session_id IS NOT NULL
+               AND m.agent_session_id <> ''
+             ORDER BY m.id DESC LIMIT 1
+         ), '')
+  FROM sessions s;
+")
+
+orphans=()      # session_ids whose latest agent_session_id has no jsonl
+path_fixes=()   # session_ids with backslash paths to normalize
+healthy=0
+empty=0
+
+for row in "${ROWS[@]}"; do
+  IFS=$'\x1f' read -r sid sname spaths agent_sid <<<"$row"
+
+  cwd="$(first_path "$spaths")"
+  [[ -z "$cwd" ]] && { dim "  · $sname [$sid] — no accessible path"; ((empty++)); continue; }
+
+  # Detect path corruption (backslashes on POSIX, where path doesn't exist as-is
+  # but its forward-slash form does).
+  needs_path_fix=0
+  if [[ "$cwd" == *\\* ]]; then
+    fixed="$(posix_normalize "$cwd")"
+    if [[ -d "$fixed" ]]; then
+      needs_path_fix=1
+      path_fixes+=("$sid|$cwd|$fixed")
+    fi
+  fi
+
+  # Resolve effective cwd for SDK file lookup
+  effective_cwd="$cwd"
+  [[ $needs_path_fix -eq 1 ]] && effective_cwd="$(posix_normalize "$cwd")"
+
+  if [[ -z "$agent_sid" ]]; then
+    ((empty++))
+    continue
+  fi
+
+  # Build expected jsonl path under either the corrupt or fixed cwd —
+  # check BOTH so we can prove the SDK definitely cannot find it.
+  encoded_corrupt="$(encode_cwd "$cwd")"
+  encoded_fixed="$(encode_cwd "$effective_cwd")"
+  jsonl_corrupt="${PROJECTS_DIR}/${encoded_corrupt}/${agent_sid}.jsonl"
+  jsonl_fixed="${PROJECTS_DIR}/${encoded_fixed}/${agent_sid}.jsonl"
+
+  if [[ -f "$jsonl_corrupt" || -f "$jsonl_fixed" ]]; then
+    ((healthy++))
+  else
+    orphans+=("$sid|$sname|$agent_sid|$effective_cwd")
+  fi
+done
+
+# --- Report ------------------------------------------------------------------
+echo
+echo "$(blue '--') Findings"
+printf "  %s healthy session(s)\n" "$(green "$healthy")"
+printf "  %s session(s) with no agent_session_id (nothing to fix)\n" "$(dim "$empty")"
+printf "  %s session(s) with corrupted path (\\\\ on POSIX)\n" "$(yellow "${#path_fixes[@]}")"
+printf "  %s ORPHAN session(s) — agent_session_id has no .jsonl on disk\n" "$(red "${#orphans[@]}")"
+echo
+
+if (( ${#path_fixes[@]} > 0 )); then
+  echo "$(yellow 'Path fixes:')"
+  for f in "${path_fixes[@]}"; do
+    IFS='|' read -r sid before after <<<"$f"
+    echo "  · $sid"
+    echo "      $(red "$before")"
+    echo "    → $(green "$after")"
+  done
+  echo
+fi
+
+if (( ${#orphans[@]} > 0 )); then
+  echo "$(red 'Orphan sessions (will lose model context — UI history kept):')"
+  for o in "${orphans[@]}"; do
+    IFS='|' read -r sid sname agent_sid cwd <<<"$o"
+    echo "  · $(red "$sname")"
+    echo "    session_id    = $sid"
+    echo "    orphan SDK id = $agent_sid"
+    echo "    cwd           = $cwd"
+  done
+  echo
+fi
+
+if (( ${#path_fixes[@]} == 0 && ${#orphans[@]} == 0 )); then
+  green "All sessions healthy. Nothing to do."; echo
+  exit 0
+fi
+
+# --- Confirm + apply ---------------------------------------------------------
+echo "$(yellow 'About to:')"
+(( ${#path_fixes[@]} > 0 )) && echo "  - Normalize backslash paths to forward slashes"
+(( ${#orphans[@]}    > 0 )) && echo "  - Clear orphan agent_session_id values (next message opens fresh SDK session, model loses prior context, UI history preserved)"
+echo
+read -rp "$(yellow 'Apply fixes?') [y/N] " ans
+[[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]] || { dim 'Aborted.'; exit 0; }
+
+# Backup DB
+ts="$(date +%Y%m%d-%H%M%S)"
+backup="${DB}.bak-${ts}"
+cp -p "$DB" "$backup"
+green "DB backed up to $backup"; echo
+
+# Apply atomically
+sqlite3 "$DB" <<SQL
+BEGIN;
+$(for f in "${path_fixes[@]}"; do
+    IFS='|' read -r sid before after <<<"$f"
+    # Replace backslashes inside the JSON array with forward slashes
+    printf "UPDATE sessions SET accessible_paths = REPLACE(accessible_paths, '\\\\\\\\', '/') WHERE id = '%s';\n" "$sid"
+done)
+$(for o in "${orphans[@]}"; do
+    IFS='|' read -r sid _ _ _ <<<"$o"
+    printf "UPDATE session_messages SET agent_session_id = '' WHERE session_id = '%s';\n" "$sid"
+done)
+COMMIT;
+SQL
+
+green "Done. Open Cherry Studio and send a new message in each affected session."
+echo "$(dim 'If anything went wrong, restore with:  cp '"$backup"' '"$DB")"
